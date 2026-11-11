@@ -1,0 +1,15 @@
+# 运行数据
+hud-config.json
+hud.log
+logs/
+todos.json
+capture*.png
+
+# 编译产物（仓库里的 DeskHud.exe 是特意附带的预编译版）
+*.pdb
+*.obj
+
+# 系统文件
+Thumbs.db
+Desktop.ini
+.vs/

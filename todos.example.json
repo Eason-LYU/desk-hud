@@ -1,0 +1,28 @@
+{
+  "items": [
+    {
+      "title": "提交课程报告",
+      "due": "2026-12-01",
+      "dueText": "12-01",
+      "source": "manual",
+      "status": "open",
+      "num": 1
+    },
+    {
+      "title": "买一根 Type-C 线",
+      "due": "2026-11-15",
+      "dueText": "11-15",
+      "source": "manual",
+      "status": "open",
+      "num": 2
+    },
+    {
+      "title": "已经做完的事（不会显示）",
+      "due": "2026-11-20",
+      "dueText": "11-20",
+      "source": "manual",
+      "status": "done",
+      "num": 3
+    }
+  ]
+}
