@@ -16,7 +16,7 @@ namespace DeskHud
         public bool FocusMode = true;
         public int BatteryLevel = -1;
         public string BatteryAt = "";
-        public string PingHost = "1.1.1.1";
+        public string PingHost = "auto";
         public bool MetricsLog = true;
         public int MetricsHours = 72;
         public int MetricsIntervalSec = 5;

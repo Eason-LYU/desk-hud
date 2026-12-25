@@ -1,4 +1,5 @@
-﻿using System;
+using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -67,8 +68,10 @@ namespace DeskHud
         static extern bool CloseHandle(IntPtr handle);
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool WriteFile(IntPtr hFile, byte[] buffer, uint numberOfBytesToWrite, out uint numberOfBytesWritten, IntPtr overlapped);
+        // 异步读必须用非托管缓冲区：托管数组只在 P/Invoke 调用期间被固定，ReadFile 返回 ERROR_IO_PENDING 后
+        // 到事件信号之间的这段时间里 GC 可能移动它，驱动仍往旧地址写 → 写坏内存。
         [DllImport("kernel32.dll", SetLastError = true)]
-        static extern bool ReadFile(IntPtr hFile, byte[] buffer, uint numberOfBytesToRead, out uint numberOfBytesRead, ref OVERLAPPED overlapped);
+        static extern bool ReadFile(IntPtr hFile, IntPtr buffer, uint numberOfBytesToRead, out uint numberOfBytesRead, ref OVERLAPPED overlapped);
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern IntPtr CreateEvent(IntPtr eventAttributes, bool manualReset, bool initialState, string name);
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -91,15 +94,49 @@ namespace DeskHud
 
         public static int? Read(ushort vid, ushort usagePage, out string error)
         {
-            error = "";
-            string path = FindPath(vid, usagePage);
-            T("FindPath -> " + (path ?? "null"));
-            if (path == null)
+            Wired = false;
+            var paths = FindPaths(vid, usagePage);
+            error = Wired ? "有线已连接，无法访问电量接口" : "未找到兼容的鼠标接口";
+            if (Wired && (paths.Count==0 || !IsCable(paths[0]))) return null;
+            foreach (string path in paths)
             {
-                error = "未找到设备接口（接收器没插？）";
-                return null;
+                bool cable = IsCable(path);
+                if (Wired && !cable) break;
+                int? level = Query(path, cable, out error);
+                if (level.HasValue) { Wired = cable; return level; }
+                if (cable) continue; // 不拿接收器的旧值冒充有线读数
             }
+            return null;
+        }
 
+        internal static bool Wired;
+        static bool IsCable(string path)
+        {
+            return path.IndexOf("pid_1312&", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        internal static byte[] Request(bool cable)
+        {
+            var b = new byte[64];
+            b[0]=8; b[2]=0x72; b[3]=2; b[5]=(byte)(cable ? 0 : 1); b[6]=7; b[7]=1;
+            for (int i=2; i<b.Length; i++) b[1] += b[i];
+            return b;
+        }
+
+        internal static int? Decode(byte[] b, int n, bool cable)
+        {
+            if (n < 8 || n > b.Length || b[0]!=8 || b[1]!=0x72 || b[2]!=0 ||
+                b[5]!=7 || b[6]<1 || b[6]>n-7 || b[7]>100) return null;
+            // Real 1312 and 12CD replies do not echo the transport selector.
+            bool legacy = b[3]==0 && b[4]==(cable ? 0 : 1);
+            bool device = b[3]==(cable ? 0x3A : 0x03) && b[4]==0;
+            if (!legacy && !device) return null;
+            return b[7];
+        }
+
+        static int? Query(string path, bool cable, out string error)
+        {
+            error = "";
             IntPtr writeHandle = CreateFile(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                 IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
             T("writeHandle=" + writeHandle.ToInt64() + " err=" + Marshal.GetLastWin32Error());
@@ -121,28 +158,25 @@ namespace DeskHud
 
             try
             {
-                var req = new byte[64];
-                req[0] = 0x08; req[1] = 0x7D; req[2] = 0x72; req[3] = 0x02;
-                req[4] = 0x00; req[5] = 0x01; req[6] = 0x07; req[7] = 0x01;
-
+                var req = Request(cable);
                 for (int attempt = 0; attempt < 3; attempt++)
                 {
                     uint written;
                     bool wok = WriteFile(writeHandle, req, (uint)req.Length, out written, IntPtr.Zero);
                     T("attempt " + attempt + " write=" + wok + " n=" + written + " err=" + Marshal.GetLastWin32Error());
-                    if (!wok)
+                    if (!wok || written != req.Length)
                     {
                         error = "发送请求失败，错误码 " + Marshal.GetLastWin32Error();
                         return null;
                     }
 
-                    int? level = WaitForReply(readHandle, 600);
+                    int? level = WaitForReply(readHandle, 600, cable);
                     T("attempt " + attempt + " level=" + (level.HasValue ? level.Value.ToString() : "null"));
                     if (level.HasValue) return level;
                     Thread.Sleep(120);
                 }
 
-                error = "接收器没有回复（鼠标可能休眠，动一下鼠标）";
+                error = cable ? "USB 已连接，未收到电量回复" : "接收器没有回复（鼠标可能休眠，动一下鼠标）";
                 return null;
             }
             finally
@@ -152,8 +186,9 @@ namespace DeskHud
             }
         }
 
-        static string FindPath(ushort vid, ushort usagePage)
+        static List<string> FindPaths(ushort vid, ushort usagePage)
         {
+            var paths = new List<string>();
             byte[] gb = HidInterfaceGuid.ToByteArray();
             var guid = new GUID
             {
@@ -166,7 +201,7 @@ namespace DeskHud
 
             IntPtr set = SetupDiGetClassDevs(ref guid, IntPtr.Zero, IntPtr.Zero, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
             T("SetupDiGetClassDevs=" + set.ToInt64());
-            if (set == INVALID_HANDLE_VALUE) return null;
+            if (set == INVALID_HANDLE_VALUE) return paths;
 
             try
             {
@@ -192,7 +227,11 @@ namespace DeskHud
 
                         IntPtr h = CreateFile(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, IntPtr.Zero,
                             OPEN_EXISTING, 0, IntPtr.Zero);
-                        if (h == INVALID_HANDLE_VALUE) continue;
+                        if (h == INVALID_HANDLE_VALUE) {
+                            if (IsCable(path) && path.ToLowerInvariant().Contains("vid_373b&pid_1312&mi_01&col03"))
+                                Wired = true;
+                            continue;
+                        }
                         try
                         {
                             var attrs = new HIDD_ATTRIBUTES();
@@ -205,7 +244,12 @@ namespace DeskHud
                             {
                                 var caps = new HIDP_CAPS();
                                 if (HidP_GetCaps(pp, ref caps) != 0x110000) continue;
-                                if (caps.UsagePage == usagePage) return path;
+                                if (IsCable(path)) Wired = true;
+                                if (caps.UsagePage == usagePage && caps.InputReportByteLength == 64 &&
+                                    caps.OutputReportByteLength == 64) {
+                                    if (IsCable(path)) paths.Insert(0,path);
+                                    else paths.Add(path);
+                                }
                             }
                             finally { HidD_FreePreparsedData(pp); }
                         }
@@ -215,57 +259,66 @@ namespace DeskHud
                 }
             }
             finally { SetupDiDestroyDeviceInfoList(set); }
-            return null;
+            return paths;
         }
 
-        static int? WaitForReply(IntPtr readHandle, int timeoutMs)
+        static int? WaitForReply(IntPtr readHandle, int timeoutMs, bool cable)
         {
             var buf = new byte[64];
-            var deadline = Environment.TickCount + timeoutMs;
-            while (Environment.TickCount < deadline)
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            while (clock.ElapsedMilliseconds < timeoutMs)
             {
-                int remaining = deadline - Environment.TickCount;
+                int remaining = timeoutMs - (int)clock.ElapsedMilliseconds;
                 if (remaining <= 0) break;
-                int? n = ReadOnce(readHandle, buf, Math.Min(remaining, 150));
-                if (!n.HasValue || n.Value < 8) continue;
-                int len = n.Value;
-                if (buf[1] == 0x72 && buf[5] == 0x07)
-                {
-                    int level = buf[7];
-                    if (level >= 0 && level <= 100) return level;
-                }
+                int? n = ReadOnce(readHandle, buf, remaining);
+                if (!n.HasValue) break;
+                if (Tracer != null) T("HID reply " + BitConverter.ToString(buf,0,Math.Min(10,n.Value)));
+                int? value = Decode(buf, n.Value, cable);
+                if (value.HasValue) return value;
             }
             return null;
         }
 
         static int? ReadOnce(IntPtr handle, byte[] buffer, int timeoutMs)
         {
+            IntPtr native = Marshal.AllocHGlobal(buffer.Length);
             var ov = new OVERLAPPED();
             ov.hEvent = CreateEvent(IntPtr.Zero, true, false, null);
-            if (ov.hEvent == IntPtr.Zero) return null;
+            if (ov.hEvent == IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(native);
+                return null;
+            }
 
             try
             {
                 uint read;
-                if (ReadFile(handle, buffer, (uint)buffer.Length, out read, ref ov))
+                if (ReadFile(handle, native, (uint)buffer.Length, out read, ref ov))
+                {
+                    if (read > 0 && read <= buffer.Length) Marshal.Copy(native, buffer, 0, (int)read);
                     return (int)read;
+                }
 
                 int err = Marshal.GetLastWin32Error();
-                if (err != 997) return null; // ERROR_IO_PENDING
+                if (err != 997) return null; // ERROR_IO_PENDING 以外都算失败
+
                 uint wait = WaitForSingleObject(ov.hEvent, (uint)timeoutMs);
                 if (wait != 0)
                 {
+                    // 超时：先取消，再等内核把这次 I/O 收尾，之后才允许释放缓冲区。
                     CancelIoEx(handle, ref ov);
                     uint drained;
                     GetOverlappedResult(handle, ref ov, out drained, true);
                     return null;
                 }
                 if (!GetOverlappedResult(handle, ref ov, out read, false)) return null;
+                if (read > 0 && read <= buffer.Length) Marshal.Copy(native, buffer, 0, (int)read);
                 return (int)read;
             }
             finally
             {
                 CloseHandle(ov.hEvent);
+                Marshal.FreeHGlobal(native);
             }
         }
     }

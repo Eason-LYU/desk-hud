@@ -146,16 +146,26 @@ namespace DeskHud
                     return;
                 }
 
+                if (args.Length > 0 && args[0] == "--diagnose")
+                {
+                    string err;
+                    HidBattery.Tracer = delegate(string line) { Log(line); };
+                    int? level = HidBattery.Read(0x373B, 0xFF05, out err);
+                    Log("USB 1312=" + HidBattery.Wired + " battery=" + (level.HasValue ? level.Value+"%" : "--") + " " + err);
+                    double result = PingStats.Read(HudConfig.Load().PingHost, 550);
+                    Log("latency=" + result + " ms " + PingStats.Source);
+                    return;
+                }
                 if (args.Length > 0 && args[0] == "--pingtest")
                 {
                     for (int i = 0; i < 3; i++)
-                        Log("pingtest " + i + " -> " + PingStats.Read("1.1.1.1", 1000) + "ms");
+                        Log("pingtest " + i + " -> " + PingStats.Read(HudConfig.Load().PingHost, 550) + "ms " + PingStats.Source);
                     return;
                 }
 
                 if (args.Length > 0 && args[0] == "--icmptest")
                 {
-                    Log("icmptest -> " + PingStats.IcmpTest("1.1.1.1"));
+                    Log("icmptest -> " + PingStats.IcmpTest(HudConfig.Load().PingHost));
                     return;
                 }
 
@@ -224,7 +234,7 @@ namespace DeskHud
             };
 
             form.Shown += delegate { timer.Start(); };
-            Application.Run(form);
+            using (timer) Application.Run(form);
         }
 
         static void SelfTest()

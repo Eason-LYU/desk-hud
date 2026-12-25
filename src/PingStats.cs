@@ -1,121 +1,83 @@
 using System;
-using System.Net;
+using System.Diagnostics;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 
 namespace DeskHud
 {
-    /// <summary>
-    /// 单次往返延迟。
-    /// 首选 IcmpSendEcho（真正的 ICMP）；如果当前进程被系统拒绝（低完整性下常见 拒绝访问），
-    /// 自动退化为 TCP 连接耗时（对 443 端口做一次握手），并在进程内记住不再重试 ICMP。
-    /// </summary>
     static class PingStats
     {
-        [DllImport("iphlpapi.dll", SetLastError = true)]
-        static extern IntPtr IcmpCreateFile();
-        [DllImport("iphlpapi.dll", SetLastError = true)]
-        static extern bool IcmpCloseHandle(IntPtr handle);
-        [DllImport("iphlpapi.dll", SetLastError = true)]
-        static extern uint IcmpSendEcho(IntPtr handle, uint address, byte[] requestData, ushort requestSize,
-                                        IntPtr requestOptions, byte[] replyBuffer, uint replySize, uint timeout);
-
-        static bool _tcpOnly;
-
-        public static bool UsingTcp { get { return _tcpOnly; } }
-
-        public static double Read(string host, int timeoutMs)
+        internal static string Source = "";
+        static string lastHost, lastMode;
+        static bool lastTcp;
+        static int hits;
+        internal static string[] Targets(string mode)
         {
-            if (!_tcpOnly)
-            {
-                double ms = IcmpPing(host, timeoutMs);
-                if (ms >= 0) return ms;
-                if (_tcpOnly) return TcpPing(host, 443, timeoutMs);
-                return -1;
-            }
-            return TcpPing(host, 443, timeoutMs);
+            if (mode == "auto" || mode == "1.1.1.1" || String.IsNullOrWhiteSpace(mode))
+                return new [] {"223.5.5.5", "119.29.29.29", "1.1.1.1"};
+            if (mode == "cn") return new [] {"223.5.5.5", "119.29.29.29"};
+            return new [] {mode == "global" ? "1.1.1.1" : mode};
         }
 
-        static double IcmpPing(string host, int timeoutMs)
+        public static double Read(string mode, int timeout)
         {
-            IntPtr handle = IcmpCreateFile();
-            if (handle == IntPtr.Zero || handle == new IntPtr(-1))
-            {
-                int err = Marshal.GetLastWin32Error();
-                LogOnce("icmp create failed err=" + err);
-                if (err == 5) _tcpOnly = true;
-                return -1;
-            }
+            return Select(mode, delegate(string host, bool tcp) { return Probe(host,tcp,timeout); });
+        }
 
+        internal static double Select(string mode, Func<string,bool,double> probe)
+        {
+            string[] targets = Targets(mode);
+            bool prefer = mode == lastMode && lastHost != null && hits < 60;
+            if (!prefer) hits = 0;
+            for (int i=-1; i<targets.Length; i++)
+            {
+                if (i<0 && !prefer) continue;
+                string host = i<0 ? lastHost : targets[i];
+                if (i>=0 && prefer && host==lastHost) continue;
+                for (int j=0; j<2; j++)
+                {
+                    bool tcp = (i<0 && lastTcp) ^ (j==1);
+                    double ms = probe(host,tcp);
+                    if (ms<0) continue;
+                    lastMode=mode; lastHost=host; lastTcp=tcp; hits++;
+                    Source=(tcp ? "TCP " : "ICMP ")+host;
+                    return ms;
+                }
+            }
+            lastHost=null; Source="";
+            return -1;
+        }
+
+        static double Probe(string host, bool tcp, int timeout)
+        {
             try
             {
-                IPAddress ip;
-                if (!IPAddress.TryParse(host, out ip))
+                if (!tcp)
                 {
-                    _tcpOnly = true;   // ICMP 需要 IP 字面量
-                    return -1;
+                    using (var p=new Ping())
+                    {
+                        var reply=p.Send(host,timeout);
+                        return reply.Status==IPStatus.Success ? reply.RoundtripTime : -1;
+                    }
                 }
-                uint addr = BitConverter.ToUInt32(ip.GetAddressBytes(), 0);
-
-                var payload = new byte[32];
-                for (int i = 0; i < payload.Length; i++) payload[i] = (byte)(i + 1);
-                var reply = new byte[64 + payload.Length + 16];
-
-                uint n = IcmpSendEcho(handle, addr, payload, (ushort)payload.Length, IntPtr.Zero,
-                                      reply, (uint)reply.Length, (uint)timeoutMs);
-                if (n == 0)
+                using(var c=new TcpClient())
                 {
-                    int err = Marshal.GetLastWin32Error();
-                    LogOnce("icmp send=0 err=" + err);
-                    if (err == 5) _tcpOnly = true;
-                    return -1;
+                    var sw=Stopwatch.StartNew();
+                    var ar=c.BeginConnect(host,443,null,null);
+                    using (var wait=ar.AsyncWaitHandle)
+                    {
+                        if (!wait.WaitOne(timeout)) return -1;
+                        c.EndConnect(ar);
+                        return sw.Elapsed.TotalMilliseconds;
+                    }
                 }
-
-                uint status = BitConverter.ToUInt32(reply, 0);
-                uint rtt = BitConverter.ToUInt32(reply, 4);
-                if (status != 0)
-                {
-                    LogOnce("icmp status=" + status);
-                    return -1;
-                }
-                return rtt;
             }
-            finally
-            {
-                IcmpCloseHandle(handle);
-            }
+            catch(Exception) { return -1; }
         }
-
-        static double TcpPing(string host, int port, int timeoutMs)
+        public static string IcmpTest(string mode)
         {
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            try
-            {
-                using (var c = new TcpClient())
-                {
-                    IAsyncResult ar = c.BeginConnect(host, port, null, null);
-                    if (!ar.AsyncWaitHandle.WaitOne(timeoutMs)) return -1;
-                    c.EndConnect(ar);
-                    sw.Stop();
-                    return sw.Elapsed.TotalMilliseconds;
-                }
-            }
-            catch
-            {
-                return -1;
-            }
-        }
-
-        static void LogOnce(string msg)
-        {
-            Program.Log("ping " + msg);
-        }
-
-        public static string IcmpTest(string host)
-        {
-            double ms = IcmpPing(host, 1000);
-            return "icmp=" + ms + "ms tcpOnly=" + _tcpOnly;
+            string host=Targets(mode)[0];
+            return host+" icmp="+Probe(host,false,1000)+"ms";
         }
     }
 }

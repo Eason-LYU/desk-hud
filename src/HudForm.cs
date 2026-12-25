@@ -84,12 +84,16 @@ namespace DeskHud
         float _scale;
 
         System.Windows.Forms.Timer _timer;
-        int _tick;
+        int _tick, _deviceGeneration;
+        System.Windows.Forms.Timer _raise;
+        Font _menuFont;
 
         int? _battery;
         string _batteryErr = "";
         DateTime _batteryAt = DateTime.MinValue;
-        bool _batteryBusy;
+        bool _batteryBusy, _wired;
+        bool? _lastLoggedWired;
+        string _pingSource = "";
 
         bool _pingOk;
         double _pingMs = -1;
@@ -195,7 +199,13 @@ namespace DeskHud
                 _animTimer.Tick += OnAnimTick;
 
                 _logTimer = new System.Windows.Forms.Timer();
-                _logTimer.Interval = Math.Max(1, _cfg.MetricsIntervalSec) * 1000;
+                // 秒数先夹到 1–3600 再乘 1000；直接 Math.Max(1, x) * 1000 在 x > 2147483 时溢出成负数，
+                // Timer.Interval 会抛 ArgumentOutOfRangeException，整个 HUD 起不来。
+                int logSecs = _cfg.MetricsIntervalSec;
+                if (logSecs < 1) logSecs = 1;
+                if (logSecs > 3600) logSecs = 3600;
+                _cfg.MetricsIntervalSec = logSecs;
+                _logTimer.Interval = logSecs * 1000;
                 _logTimer.Tick += delegate { LogSample(); };
             }
         }
@@ -385,6 +395,10 @@ namespace DeskHud
         {
             // WM_DPICHANGED：系统会给出一个“建议矩形”，WinForms 会直接采用，
             // 导致真正尺寸和 _scale 脱节（面板被裁）。这里拦下来，统一交给 CheckScale。
+            if (m.Msg == 0x0219 && !_preview) {
+                _deviceGeneration++;
+                _lastBattery = DateTime.MinValue;
+            }
             if (m.Msg == 0x02E0)
             {
                 m.Result = IntPtr.Zero;
@@ -485,9 +499,10 @@ namespace DeskHud
             string batLabel = stale && _batteryAt != DateTime.MinValue
                 ? "鼠标电量 · " + _batteryAt.ToString("HH:mm")
                 : "鼠标电量";
+            if (_wired) batLabel = "鼠标 · USB 有线";
             Txt(g, batLabel, _fLabel, low ? BatteryLow : TextSecondary, RF(PAD, 64, 150, 15),
                 StringAlignment.Near, StringAlignment.Center, false);
-            Txt(g, ok ? Math.Round(shown) + "%" : "--", _fBig, valCol,
+            Txt(g, ok ? Math.Round(shown) + "%" : (_wired ? "USB" : "--"), _fBig, valCol,
                 RF(BaseW - PAD - 96, 57, 96, 28), StringAlignment.Far, StringAlignment.Center, false);
             Bar(g, RF(PAD, 88, BaseW - 2 * PAD, 5), shown, barCol);
         }
@@ -576,7 +591,7 @@ namespace DeskHud
                 col = BatteryLow;
             }
 
-            Txt(g, "延迟", _fLabel, TextSecondary, RF(PAD, y, 80, 15),
+            Txt(g, _pingSource.StartsWith("TCP") ? "延迟 TCP" : "延迟", _fLabel, TextSecondary, RF(PAD, y, 80, 15),
                 StringAlignment.Near, StringAlignment.Center, false);
             Txt(g, text, _fValue, col, RF(BaseW - PAD - 190, y, 190, 15),
                 StringAlignment.Far, StringAlignment.Center, false);
@@ -915,12 +930,14 @@ namespace DeskHud
             }
 
             // 重新插入 TopMost 带，压过同层的旧悬浮窗
-            var raise = new System.Windows.Forms.Timer();
+            var raise = _raise = new System.Windows.Forms.Timer();
             raise.Interval = 300;
             raise.Tick += delegate
             {
                 raise.Stop();
                 raise.Dispose();
+                _raise = null;
+                if (!TopMost) return;
                 TopMost = false;
                 TopMost = true;
             };
@@ -943,12 +960,13 @@ namespace DeskHud
                 _lastLowRefresh = now;
 
                 RefreshStats();
-                if (_tick % 2 == 0) RefreshPing();
+                if (!_lowPower) _animTimer.Start();
+                if (_lowPower || _tick % 2 == 0) RefreshPing();
                 CheckScale(false);
 
                 DateTime t = DateTime.Now;
                 if ((t - _lastTodos).TotalSeconds >= 30) { _lastTodos = t; RefreshTodos(); }
-                if ((t - _lastBattery).TotalSeconds >= 60) { _lastBattery = t; RefreshBattery(); }
+                if (!_batteryBusy && (t - _lastBattery).TotalSeconds >= 60) { _lastBattery = t; RefreshBattery(); }
 
                 Invalidate();
             }
@@ -998,6 +1016,7 @@ namespace DeskHud
             }
 
             if (changed) Invalidate();
+            else if (!_battery.HasValue || _battery.Value > 20 || BatteryStale) _animTimer.Stop();
         }
 
         static bool StepAnim(ref double cur, double target)
@@ -1087,13 +1106,18 @@ namespace DeskHud
 
             ThreadPool.QueueUserWorkItem(delegate
             {
-                double ms = PingStats.Read(host, 1000);
+                double ms = PingStats.Read(host, 500);
                 try
                 {
                     if (IsDisposed) return;
                     BeginInvoke((Action)delegate
                     {
                         _pingBusy = false;
+                        if (_cfg.PingHost != host) { RefreshPing(); return; }
+                        if (_pingSource != PingStats.Source) {
+                            _pingHist.Clear(); _pingJitter = 0;
+                            _pingSource = PingStats.Source; UpdateTip();
+                        }
                         if (ms >= 0)
                         {
                             _pingOk = true;
@@ -1194,6 +1218,7 @@ namespace DeskHud
         {
             if (_preview || _batteryBusy) return;
             _batteryBusy = true;
+            int generation = _deviceGeneration;
 
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -1215,9 +1240,17 @@ namespace DeskHud
                     BeginInvoke((Action)delegate
                     {
                         _batteryBusy = false;
+                        if (generation != _deviceGeneration) { _lastBattery = DateTime.MinValue; return; }
+                        if (_wired != HidBattery.Wired) { _battery = null; _anBattery = -1; }
+                        _wired = HidBattery.Wired;
+                        if (_wired && !v.HasValue) { _battery = null; _anBattery = -1; }
                         if (v.HasValue)
                         {
+                            if (_battery != v || _batteryErr.Length > 0 || _wired != _lastLoggedWired)
+                                Program.Log("battery " + (_wired ? "USB " : "2.4G ") + v + "%");
+                            _lastLoggedWired = _wired;
                             _battery = v;
+                            if (!_lowPower) _animTimer.Start();
                             _batteryAt = DateTime.Now;
                             _batteryErr = "";
                         }
@@ -1250,6 +1283,7 @@ namespace DeskHud
             }
             else if (!string.IsNullOrEmpty(_batteryErr)) text = _batteryErr + "   ·   右键 → 立即刷新";
             else text = "正在读取鼠标电量…";
+            if (_pingSource.Length > 0) text += "\n延迟 · " + _pingSource;
             _tip.SetToolTip(this, text);
         }
 
@@ -1287,8 +1321,22 @@ namespace DeskHud
             if (_animTimer != null) _animTimer.Stop();
             if (_logTimer != null) _logTimer.Stop();
             SaveConfig();
-            DisposeFonts();
             base.OnFormClosing(e);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) {
+                if (_timer != null) _timer.Dispose();
+                if (_animTimer != null) _animTimer.Dispose();
+                if (_logTimer != null) _logTimer.Dispose();
+                if (_raise != null) _raise.Dispose();
+                if (_tip != null) _tip.Dispose();
+                if (ContextMenuStrip != null) ContextMenuStrip.Dispose();
+                if (_menuFont != null) _menuFont.Dispose();
+                DisposeFonts();
+            }
+            base.Dispose(disposing);
         }
 
         void SaveConfig()
@@ -1317,6 +1365,7 @@ namespace DeskHud
             _theme = theme;
             _cfg.Theme = theme;
             ApplyTheme();
+            RefreshMenuTheme();
             _cfg.Save();
             Invalidate();
             UpdateMenuText();
@@ -1642,7 +1691,7 @@ namespace DeskHud
 
             menu.Renderer = renderer;
             menu.ShowImageMargin = false;
-            menu.Font = new Font("Microsoft YaHei UI", 9f);
+            menu.Font = _menuFont = new Font("Microsoft YaHei UI", 9f);
 
             menu.Items.Add("打开待办文件", null, delegate { OpenTodos(); });
             menu.Items.Add("立即刷新", null, delegate { RefreshAll(); });
@@ -1661,6 +1710,21 @@ namespace DeskHud
             }
             _opMenu = op;
             menu.Items.Add(op);
+            var targets = new ToolStripMenuItem("延迟检测");
+            var modes = new [] {"auto","cn","global"};
+            var labels = new [] {"自动 · 优先中国内地","仅中国内地 · 阿里 / 腾讯","仅 1.1.1.1"};
+            for (int i=0;i<modes.Length;i++) {
+                string mode=modes[i];
+                var item=new ToolStripMenuItem(labels[i]);
+                item.Checked=_cfg.PingHost==mode || (mode=="auto" && _cfg.PingHost=="1.1.1.1");
+                item.Click += delegate {
+                    foreach (ToolStripMenuItem other in targets.DropDownItems) other.Checked=false;
+                    item.Checked=true; _cfg.PingHost=mode; _cfg.Save();
+                    _pingOk=false; _pingHist.Clear(); RefreshPing();
+                };
+                targets.DropDownItems.Add(item);
+            }
+            menu.Items.Add(targets);
 
             _topMenu = new ToolStripMenuItem();
             _topMenu.Click += delegate { TopMost = !TopMost; };
@@ -1701,20 +1765,28 @@ namespace DeskHud
             ContextMenuStrip = menu;
             menu.Opening += delegate { UpdateMenuText(); };
 
-            SetMenuColors(menu, renderer);
+            RefreshMenuTheme();
             UpdateMenuText();
         }
 
-        static void SetMenuColors(ToolStripDropDown m, ToolStripRenderer renderer)
+        void RefreshMenuTheme()
         {
-            m.BackColor = Color.FromArgb(32, 33, 39);
-            m.ForeColor = Color.FromArgb(227, 229, 235);
+            var renderer = _theme == "light" ? new ToolStripProfessionalRenderer() :
+                new ToolStripProfessionalRenderer(new DarkColorTable());
+            renderer.RoundedEdges = false;
+            SetMenuColors(ContextMenuStrip, renderer);
+        }
+
+        void SetMenuColors(ToolStripDropDown m, ToolStripRenderer renderer)
+        {
+            m.BackColor = _theme == "light" ? Color.White : Color.FromArgb(32, 33, 39);
+            m.ForeColor = _theme == "light" ? Color.Black : Color.FromArgb(227, 229, 235);
             m.Renderer = renderer;
             foreach (ToolStripItem item in m.Items)
             {
                 item.ForeColor = m.ForeColor;
                 var mi = item as ToolStripMenuItem;
-                if (mi != null) SetMenuColors(mi.DropDown, renderer);
+                if (mi != null && mi.HasDropDownItems) SetMenuColors(mi.DropDown, renderer);
             }
         }
 

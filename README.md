@@ -1,10 +1,17 @@
-# Desk HUD · 桌面小仪表盘
+﻿# Desk HUD · 桌面小仪表盘
 
 一个常驻桌面的无边框小窗：**鼠标电量、CPU、内存、GPU、显存、网络、延迟、待办**，合成一块不抢焦点的小面板。
 
 C# / .NET Framework 4.x，零第三方依赖，`csc` 直接编译；内置深/浅主题、极简模式、全屏自动极简、低功耗与指标循环录制。
 
 ![深色主题](screenshots/dark.png)
+
+## 电量与延迟检测
+
+ATK 373B 有线 1312 优先于无线 12CD。插拔后自动重读，USB 无有效回复时不沿用接收器读数。
+右键可选自动、内地或海外。自动模式依次尝试 223.5.5.5、119.29.29.29、1.1.1.1，记住可用节点，每 60 次成功后重新选择。旧配置 1.1.1.1 视为自动。
+优先 ICMP，受限或超时时回退 TCP 443。悬停可查看来源。代理可能使 TCP 只反映本地握手。
+运行 DeskHud.exe --diagnose 后可在 hud.log 检查实际回包与延迟。
 
 ## 功能
 
@@ -15,7 +22,6 @@ C# / .NET Framework 4.x，零第三方依赖，`csc` 直接编译；内置深/�
 - **GPU**：NVML（驱动自带 `nvml.dll`）读利用率、温度、整卡功耗；支持的机型显示风扇转速
 - **显存**：NVML 读已用 / 总量，单独一行
 - **网络**：`GetIfTable` 计数差分，上下行速率 + 60 秒 sparkline
-- **延迟**：每 2 秒探测一次 `pingHost`（默认 `1.1.1.1`），显示毫秒与抖动 ±，带 30 秒曲线
 - **待办**：读本机 `todos.json`，列出 `status=open` 的前 3 条，按截止日排序
 - **阈值提醒**：电量 ≤ 20% 闪红、内存 ≥ 90% 变红、GPU ≥ 85°C 变红
 - **主题 / 极简**：深色、浅色；极简模式只留时钟、电量、GPU、显存、延迟
@@ -53,7 +59,6 @@ build.cmd
 | `theme` | `dark` / `light` |
 | `compact` | 是否手动极简 |
 | `focusMode` | 是否启用全屏自动极简 |
-| `pingHost` | 延迟探测目标（只接受 IP 字面量） |
 | `metricsLog` / `metricsHours` / `metricsIntervalSec` | 指标录制开关、保留小时数、采样间隔 |
 | `todosPath` | 待办 JSON 的路径，默认 exe 同目录的 `todos.json` |
 | `batteryLevel` / `batteryAt` | 上次读到的鼠标电量与时间（重启后先显示上次值） |
@@ -117,3 +122,4 @@ ts,cpu,mem,memGb,gpu,vram,gtemp,gpow,netIn,netOut,ping,pingOk,bat
 ## 许可
 
 MIT，见 [LICENSE](LICENSE)。
+
